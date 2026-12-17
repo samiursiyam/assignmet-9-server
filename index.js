@@ -74,6 +74,81 @@ const services = database.collection("services");
 const bookings = database.collection("bookings");
 const payments = database.collection("payments");
 
+// A payment must never be recorded twice, even if the Stripe webhook and the
+// success-page verification race each other.
+try {
+    await payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true });
+    // One successful checkout per booking, even if two sessions are created.
+    await payments.createIndex({ bookingId: 1 }, { unique: true, sparse: true });
+} catch (error) {
+    console.warn('[db] Could not create payment uniqueness indexes:', error.message);
+}
+
+function isValidHttpUrl(value) {
+    try {
+        const url = new URL(String(value));
+        return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+function toObjectId(value) {
+    try {
+        return new ObjectId(value);
+    } catch {
+        return null;
+    }
+}
+
+// Atomic guard against two active requests for the same customer + service.
+// `activeKey` is only present while a booking is active, so completed,
+// cancelled and rejected bookings never block a new request.
+const ACTIVE_BOOKING_STATUSES = ['requested', 'accepted', 'in-progress'];
+try {
+    await bookings.updateMany(
+        { status: { $in: ACTIVE_BOOKING_STATUSES } },
+        { $set: { activeKey: 'active' } },
+    );
+    await bookings.updateMany(
+        { status: { $nin: ACTIVE_BOOKING_STATUSES } },
+        { $unset: { activeKey: '' } },
+    );
+    await bookings.createIndex(
+        { customerEmail: 1, serviceId: 1, activeKey: 1 },
+        { unique: true, sparse: true },
+    );
+} catch (error) {
+    console.warn('[db] Could not create active booking index:', error.message);
+}
+
+await migrateLegacyBookingStatuses();
+
+async function migrateLegacyBookingStatuses() {
+    const legacyStatuses = ['approved', 'quoted', 'quote-accepted'];
+    const legacy = await bookings.find({
+        $or: [
+            { status: { $in: legacyStatuses } },
+            { 'statusHistory.status': { $in: legacyStatuses } },
+        ],
+    }).toArray();
+    if (!legacy.length) return;
+
+    const mapStatus = (status) => legacyStatuses.includes(status) ? 'accepted' : status;
+    for (const booking of legacy) {
+        const updates = { updatedAt: new Date() };
+        if (legacyStatuses.includes(booking.status)) updates.status = 'accepted';
+        if (Array.isArray(booking.statusHistory)) {
+            updates.statusHistory = booking.statusHistory.map((entry) => ({
+                ...entry,
+                status: mapStatus(entry.status),
+            }));
+        }
+        await bookings.updateOne({ _id: booking._id }, { $set: updates });
+    }
+    console.log(`[db] Migrated ${legacy.length} legacy booking(s) to the current status pipeline`);
+}
+
 // ---------- BetterAuth ----------
 const auth = betterAuth({
     secret: process.env.BETTER_AUTH_SECRET || 'dev-only-better-auth-secret',
@@ -94,7 +169,7 @@ const auth = betterAuth({
         user: {
             create: {
                 before: async (user) => ({
-                    data: { ...user, role: ['customer', 'technician'].includes(user.role) ? user.role : 'customer', plan: 'free' },
+                    data: { ...user, role: ['customer', 'technician', 'admin'].includes(user.role) ? user.role : 'customer', plan: 'free' },
                 }),
             },
             update: {
@@ -105,6 +180,26 @@ const auth = betterAuth({
             },
         },
     },
+});
+
+// ---------- auth bridge ----------
+// Registered before the BetterAuth catch-all so these routes are reachable.
+app.get('/api/auth/token', async (req, res) => {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session?.user) return res.status(401).send({ message: 'No active session' });
+    const id = toObjectId(session.user.id);
+    const dbUser = id ? await users.findOne({ _id: id }) : null;
+    if (!dbUser || dbUser.status === 'suspended') return res.status(401).send({ message: 'No active session' });
+    res.send({ token: signAccessToken(dbUser ?? session.user) });
+});
+
+app.get('/api/auth/me', async (req, res) => {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session?.user) return res.status(401).send({ message: 'No active session' });
+    const id = toObjectId(session.user.id);
+    const dbUser = id ? await users.findOne({ _id: id }) : null;
+    if (dbUser) { delete dbUser.password; delete dbUser.passwordHash; }
+    res.send({ user: dbUser ?? session.user });
 });
 
 const betterAuthHandler = toNodeHandler(auth);
@@ -129,7 +224,10 @@ app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), asy
 
     if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
         const session = event.data.object;
-        if (session.payment_status === 'paid') await recordPaidCheckout(session);
+        if (session.payment_status === 'paid') {
+            const payment = await recordPaidCheckout(session);
+            if (!payment) console.warn('[payments] Paid checkout was not recorded:', session.id);
+        }
     }
     res.send({ received: true });
 });
@@ -163,7 +261,8 @@ app.use((req, res, next) => {
 });
 
 // ---------- helpers ----------
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-jwt-secret';
+if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET must be configured');
+const JWT_SECRET = process.env.JWT_SECRET;
 const PERMISSIONS = {
     customer: ['requestRepair', 'pay', 'editOwnProfile'],
     technician: ['manageService', 'manageRequests', 'editOwnProfile'],
@@ -198,7 +297,11 @@ const verifyToken = async (req, res, next) => {
 
     let user;
     if (decoded.email) user = await users.findOne({ email: String(decoded.email).toLowerCase() });
-    else if (decoded.id) user = await users.findOne({ _id: new ObjectId(decoded.id) });
+    else if (decoded.id) {
+        const id = toObjectId(decoded.id);
+        if (!id) return res.status(401).send({ message: 'Unauthorized' });
+        user = await users.findOne({ _id: id });
+    }
 
     if (!user) return res.status(401).send({ message: 'Unauthorized' });
     if (user.status === 'suspended') return res.status(403).send({ message: 'Account suspended' });
@@ -235,22 +338,6 @@ app.get('/api/health', (req, res) => {
     res.send({ status: 'ok', service: 'fixmate-api', time: new Date().toISOString() });
 });
 
-// ---------- auth bridge ----------
-app.get('/api/auth/token', async (req, res) => {
-    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
-    if (!session?.user) return res.status(401).send({ message: 'No active session' });
-    const dbUser = await users.findOne({ _id: new ObjectId(session.user.id) });
-    res.send({ token: signAccessToken(dbUser ?? session.user) });
-});
-
-app.get('/api/auth/me', async (req, res) => {
-    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
-    if (!session?.user) return res.status(401).send({ message: 'No active session' });
-    const dbUser = await users.findOne({ _id: new ObjectId(session.user.id) });
-    if (dbUser) { delete dbUser.password; delete dbUser.passwordHash; }
-    res.send({ user: dbUser ?? session.user });
-});
-
 // ---------- services ----------
 const CATEGORIES = ['Smartphone', 'Laptop & PC', 'AC', 'Refrigerator', 'TV', 'Washing Machine', 'Electrical'];
 const MODES = ['Home Visit', 'Shop Drop-off'];
@@ -266,9 +353,10 @@ app.get('/api/services', async (req, res) => {
     const query = { approvalStatus: 'approved', isAvailable: true };
 
     if (typeof req.query.search === 'string' && req.query.search.trim()) {
+        const term = req.query.search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         query.$or = [
-            { title: { $regex: req.query.search.trim(), $options: 'i' } },
-            { category: { $regex: req.query.search.trim(), $options: 'i' } },
+            { title: { $regex: term, $options: 'i' } },
+            { category: { $regex: term, $options: 'i' } },
         ];
     }
     if (typeof req.query.category === 'string' && req.query.category.trim()) query.category = req.query.category.trim();
@@ -300,6 +388,7 @@ app.post('/api/services', verifyToken, verifyTechnician, async (req, res) => {
     if (!MODES.includes(body.serviceMode)) return res.status(400).send({ message: 'Invalid serviceMode' });
     if (String(body.title).trim().length < 3) return res.status(400).send({ message: 'title must be at least 3 characters' });
     if (String(body.description).trim().length < 10) return res.status(400).send({ message: 'description must be at least 10 characters' });
+    if (!isValidHttpUrl(String(body.image).trim())) return res.status(400).send({ message: 'image must be a valid URL' });
     const price = Number(body.basePrice);
     if (!Number.isFinite(price) || price <= 0) return res.status(400).send({ message: 'basePrice must be greater than 0' });
 
@@ -329,11 +418,13 @@ app.post('/api/services', verifyToken, verifyTechnician, async (req, res) => {
         updatedAt: now,
     };
     const result = await services.insertOne(doc);
-    res.send(result);
+    res.status(201).send(await services.findOne({ _id: result.insertedId }));
 });
 
 app.patch('/api/services/:id/availability', verifyToken, verifyTechnician, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid service id' });
+    const query = { _id: id };
     const service = await services.findOne(query);
     if (!service) return res.status(404).send({ message: 'Service not found' });
     if (String(service.technicianEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
@@ -341,13 +432,19 @@ app.patch('/api/services/:id/availability', verifyToken, verifyTechnician, async
     }
 
     const requested = typeof req.body?.isAvailable === 'boolean' ? req.body.isAvailable : !service.isAvailable;
-    const result = await services.updateOne(query, { $set: { isAvailable: requested, updatedAt: new Date() } });
-    res.send(result);
+    const updated = await services.findOneAndUpdate(
+        query,
+        { $set: { isAvailable: requested, updatedAt: new Date() } },
+        { returnDocument: 'after' },
+    );
+    res.send(updated);
 });
 
 app.get('/api/services/:id', async (req, res) => {
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid service id' });
     const result = await services.findOne({
-        _id: new ObjectId(req.params.id),
+        _id: id,
         approvalStatus: 'approved',
         isAvailable: true,
     });
@@ -356,7 +453,9 @@ app.get('/api/services/:id', async (req, res) => {
 });
 
 app.patch('/api/services/:id', verifyToken, verifyTechnician, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid service id' });
+    const query = { _id: id };
     const service = await services.findOne(query);
     if (!service) return res.status(404).send({ message: 'Service not found' });
     if (String(service.technicianEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
@@ -371,30 +470,46 @@ app.patch('/api/services/:id', verifyToken, verifyTechnician, async (req, res) =
     if (req.body.basePrice !== undefined) updates.basePrice = Number(req.body.basePrice);
     if (!Object.keys(updates).length) return res.status(400).send({ message: 'No editable fields were provided' });
 
-    const result = await services.updateOne(query, { $set: { ...updates, approvalStatus: 'pending', updatedAt: new Date() } });
-    res.send(result);
+    if (updates.title !== undefined && updates.title.length < 3) return res.status(400).send({ message: 'title must be at least 3 characters' });
+    if (updates.description !== undefined && updates.description.length < 10) return res.status(400).send({ message: 'description must be at least 10 characters' });
+    if (updates.category !== undefined && !CATEGORIES.includes(updates.category)) return res.status(400).send({ message: 'Invalid category' });
+    if (updates.serviceMode !== undefined && !MODES.includes(updates.serviceMode)) return res.status(400).send({ message: 'Invalid serviceMode' });
+    if (updates.basePrice !== undefined && (!Number.isFinite(updates.basePrice) || updates.basePrice <= 0)) {
+        return res.status(400).send({ message: 'basePrice must be greater than 0' });
+    }
+    if (updates.image !== undefined && !isValidHttpUrl(updates.image)) return res.status(400).send({ message: 'image must be a valid URL' });
+
+    const updated = await services.findOneAndUpdate(
+        query,
+        { $set: { ...updates, approvalStatus: 'pending', updatedAt: new Date() } },
+        { returnDocument: 'after' },
+    );
+    res.send(updated);
 });
 
 app.delete('/api/services/:id', verifyToken, verifyTechnician, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid service id' });
+    const query = { _id: id };
     const service = await services.findOne(query);
     if (!service) return res.status(404).send({ message: 'Service not found' });
     if (String(service.technicianEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
         return res.status(403).send({ message: 'Forbidden' });
     }
-    const result = await services.deleteOne(query);
-    res.send(result);
+    await services.deleteOne(query);
+    res.send({ message: 'Service deleted' });
 });
 
 // ---------- bookings ----------
-// Workflow: requested -> approved (admin) -> quoted (technician) ->
-// quote-accepted (customer) -> in-progress -> completed -> paid.
+// Workflow: requested -> accepted/rejected (technician) or cancelled (customer)
+// -> in-progress -> completed (technician sets finalAmount) -> paid (Stripe).
 // Only active states block a new request for the same service; completed,
 // rejected and cancelled bookings free the customer to book again.
-const ACTIVE_STATUSES = ['requested', 'approved', 'quoted', 'quote-accepted', 'in-progress'];
-const CUSTOMER_CANCELLABLE = ['requested', 'approved', 'quoted', 'quote-accepted'];
+const ACTIVE_STATUSES = ['requested', 'accepted', 'in-progress'];
+const CUSTOMER_CANCELLABLE = ['requested'];
 const TECHNICIAN_TRANSITIONS = {
-    'quote-accepted': ['in-progress'],
+    requested: ['accepted', 'rejected'],
+    accepted: ['in-progress'],
     'in-progress': ['completed'],
 };
 
@@ -415,7 +530,11 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
         return res.status(400).send({ message: 'problemDescription must be at least 20 characters' });
     }
 
-    const objectId = new ObjectId(serviceId);
+    const objectId = toObjectId(serviceId);
+    if (!objectId) return res.status(400).send({ message: 'Invalid serviceId' });
+    if (String(body.address).trim().length > 300) return res.status(400).send({ message: 'address is too long' });
+    if (String(body.problemDescription).trim().length > 2000) return res.status(400).send({ message: 'problemDescription is too long' });
+
     const service = await services.findOne({ _id: objectId, approvalStatus: 'approved', isAvailable: true });
     if (!service) return res.status(404).send({ message: 'Service not found or unavailable' });
 
@@ -431,7 +550,7 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
         basePrice: Number(service.basePrice),
         technicianName: service.technicianName,
         technicianEmail: service.technicianEmail,
-        customerName: body.customerName || req.user.name || '',
+        customerName: req.user.name || '',
         customerEmail: req.user.email,
         customerPhone: String(body.phone ?? body.customerPhone).trim(),
         address: String(body.address).trim(),
@@ -440,12 +559,20 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
         status: 'requested',
         finalAmount: Number(service.basePrice),
         paymentStatus: 'unpaid',
+        activeKey: 'active',
         statusHistory: [{ status: 'requested', changedAt: now }],
         createdAt: now,
         updatedAt: now,
     };
-    const result = await bookings.insertOne(doc);
-    res.status(201).send({ ...doc, _id: result.insertedId });
+    try {
+        const result = await bookings.insertOne(doc);
+        res.status(201).send({ ...doc, _id: result.insertedId });
+    } catch (error) {
+        if (error?.code === 11000) {
+            return res.status(400).send({ message: 'You already have an active request for this service' });
+        }
+        throw error;
+    }
 });
 
 app.get('/api/bookings/my', verifyToken, verifyCustomer, async (req, res) => {
@@ -459,7 +586,9 @@ app.get('/api/bookings/technician', verifyToken, verifyTechnician, async (req, r
 });
 
 app.patch('/api/bookings/:id/cancel', verifyToken, verifyCustomer, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid booking id' });
+    const query = { _id: id };
     const booking = await bookings.findOne(query);
     if (!booking) return res.status(404).send({ message: 'Booking not found' });
     if (String(booking.customerEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
@@ -473,12 +602,15 @@ app.patch('/api/bookings/:id/cancel', verifyToken, verifyCustomer, async (req, r
     const statusHistory = appendHistory(booking, 'cancelled', now);
     await bookings.updateOne(query, {
         $set: { status: 'cancelled', statusHistory, cancelledAt: now, updatedAt: now },
+        $unset: { activeKey: '' },
     });
     res.send(await bookings.findOne(query));
 });
 
 app.patch('/api/bookings/:id/status', verifyToken, verifyTechnician, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid booking id' });
+    const query = { _id: id };
     const booking = await bookings.findOne(query);
     if (!booking) return res.status(404).send({ message: 'Booking not found' });
     if (String(booking.technicianEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
@@ -490,73 +622,26 @@ app.patch('/api/bookings/:id/status', verifyToken, verifyTechnician, async (req,
         return res.status(400).send({ message: `Cannot change status from "${booking.status}" to "${nextStatus}"` });
     }
 
-    // The amount is locked once the customer accepts the technician's quote.
-    if (!Number.isFinite(Number(booking.finalAmount)) || Number(booking.finalAmount) <= 0) {
-        return res.status(400).send({ message: 'A valid quoted amount is required before work can proceed' });
+    const updates = {};
+    if (nextStatus === 'completed') {
+        // The technician must supply the final amount when completing the job.
+        const finalAmount = Number(req.body.finalAmount);
+        if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+            return res.status(400).send({ message: 'finalAmount must be a number greater than 0' });
+        }
+        updates.finalAmount = finalAmount;
     }
 
     const now = new Date();
     const statusHistory = appendHistory(booking, nextStatus, now);
-    const updates = { status: nextStatus, statusHistory, updatedAt: now };
-    if (nextStatus === 'in-progress') updates.workStartedAt = now;
-    if (nextStatus === 'completed') updates.completedAt = now;
+    Object.assign(updates, { status: nextStatus, statusHistory, updatedAt: now });
 
-    await bookings.updateOne(query, { $set: updates });
-    res.send(await bookings.findOne(query));
-});
-
-// Technician sends (or revises) the price quote after admin approval.
-app.patch('/api/bookings/:id/quote', verifyToken, verifyTechnician, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
-    const booking = await bookings.findOne(query);
-    if (!booking) return res.status(404).send({ message: 'Booking not found' });
-    if (String(booking.technicianEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
-        return res.status(403).send({ message: 'Forbidden' });
-    }
-    if (!['approved', 'quoted'].includes(booking.status)) {
-        return res.status(400).send({ message: `A quote can only be sent after admin approval (current: "${booking.status}")` });
-    }
-
-    const amount = Number(req.body.amount ?? req.body.finalAmount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-        return res.status(400).send({ message: 'Quote amount must be greater than 0' });
-    }
-    const note = String(req.body.note ?? req.body.quoteNote ?? '').trim();
-    if (note.length > 500) return res.status(400).send({ message: 'Quote note must be 500 characters or fewer' });
-
-    const now = new Date();
-    const statusHistory = appendHistory(booking, 'quoted', now);
-    await bookings.updateOne(query, {
-        $set: {
-            status: 'quoted',
-            finalAmount: amount,
-            quoteNote: note,
-            quotedAt: now,
-            quoteAcceptedAt: null,
-            statusHistory,
-            updatedAt: now,
-        },
-    });
-    res.send(await bookings.findOne(query));
-});
-
-// Customer accepts the technician's quote so work can start.
-app.patch('/api/bookings/:id/quote/accept', verifyToken, verifyCustomer, async (req, res) => {
-    const query = { _id: new ObjectId(req.params.id) };
-    const booking = await bookings.findOne(query);
-    if (!booking) return res.status(404).send({ message: 'Booking not found' });
-    if (String(booking.customerEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
-        return res.status(403).send({ message: 'Forbidden' });
-    }
-    if (booking.status !== 'quoted') {
-        return res.status(400).send({ message: `There is no open quote to accept (current: "${booking.status}")` });
-    }
-
-    const now = new Date();
-    const statusHistory = appendHistory(booking, 'quote-accepted', now);
-    await bookings.updateOne(query, {
-        $set: { status: 'quote-accepted', quoteAcceptedAt: now, statusHistory, updatedAt: now },
-    });
+    await bookings.updateOne(
+        query,
+        nextStatus === 'completed' || nextStatus === 'rejected'
+            ? { $set: updates, $unset: { activeKey: '' } }
+            : { $set: updates },
+    );
     res.send(await bookings.findOne(query));
 });
 
@@ -570,9 +655,18 @@ app.patch('/api/users/profile', verifyToken, async (req, res) => {
     }
     if (!Object.keys(updates).length) return res.status(400).send({ message: 'No profile fields were provided' });
     if (updates.name !== undefined && !updates.name) return res.status(400).send({ message: 'name cannot be empty' });
+    if (updates.name !== undefined && updates.name.length > 100) return res.status(400).send({ message: 'name is too long' });
+    if (updates.phone !== undefined && updates.phone.length > 50) return res.status(400).send({ message: 'phone is too long' });
+    if (updates.area !== undefined && updates.area.length > 120) return res.status(400).send({ message: 'area is too long' });
+    if (updates.bio !== undefined && updates.bio.length > 1000) return res.status(400).send({ message: 'bio is too long' });
+    if (updates.image !== undefined && updates.image && !isValidHttpUrl(updates.image)) {
+        return res.status(400).send({ message: 'image must be a valid URL' });
+    }
 
-    const result = await users.updateOne({ _id: req.user._id }, { $set: { ...updates, updatedAt: new Date() } });
-    res.send(result);
+    await users.updateOne({ _id: req.user._id }, { $set: { ...updates, updatedAt: new Date() } });
+    const updated = await users.findOne({ _id: req.user._id });
+    if (updated) { delete updated.password; delete updated.passwordHash; }
+    res.send(updated);
 });
 
 // ---------- admin ----------
@@ -586,9 +680,14 @@ app.patch('/api/admin/users/:id/role', verifyToken, verifyAdmin, async (req, res
     const role = req.body.role;
     if (!['customer', 'technician', 'admin'].includes(role)) return res.status(400).send({ message: 'Invalid role' });
     if (req.params.id === req.user._id.toString()) return res.status(400).send({ message: 'You cannot change your own role' });
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid user id' });
 
-    const result = await users.updateOne({ _id: new ObjectId(req.params.id) }, { $set: { role, updatedAt: new Date() } });
-    res.send(result);
+    const result = await users.updateOne({ _id: id }, { $set: { role, updatedAt: new Date() } });
+    if (!result.matchedCount) return res.status(404).send({ message: 'User not found' });
+    const updated = await users.findOne({ _id: id });
+    if (updated) { delete updated.password; delete updated.passwordHash; }
+    res.send(updated);
 });
 
 app.get('/api/admin/services', verifyToken, verifyAdmin, async (req, res) => {
@@ -601,44 +700,17 @@ app.patch('/api/admin/services/:id/approval', verifyToken, verifyAdmin, async (r
     if (!['approved', 'rejected'].includes(approvalStatus)) {
         return res.status(400).send({ message: 'approvalStatus must be approved or rejected' });
     }
-    const result = await services.updateOne({ _id: new ObjectId(req.params.id) }, { $set: { approvalStatus, updatedAt: new Date() } });
-    res.send(result);
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).send({ message: 'Invalid service id' });
+
+    const result = await services.updateOne({ _id: id }, { $set: { approvalStatus, updatedAt: new Date() } });
+    if (!result.matchedCount) return res.status(404).send({ message: 'Service not found' });
+    res.send(await services.findOne({ _id: id }));
 });
 
 app.get('/api/admin/bookings', verifyToken, verifyAdmin, async (req, res) => {
     const result = await bookings.find({}).sort({ createdAt: -1 }).toArray();
     res.send(result);
-});
-
-// Admin approves or rejects a customer request before the technician can quote.
-app.patch('/api/admin/bookings/:id/approval', verifyToken, verifyAdmin, async (req, res) => {
-    const status = req.body.status ?? req.body.approvalStatus;
-    if (!['approved', 'rejected'].includes(status)) {
-        return res.status(400).send({ message: 'status must be approved or rejected' });
-    }
-
-    const query = { _id: new ObjectId(req.params.id) };
-    const booking = await bookings.findOne(query);
-    if (!booking) return res.status(404).send({ message: 'Booking not found' });
-    if (booking.status !== 'requested') {
-        return res.status(400).send({ message: `Only requested bookings can be reviewed (current: "${booking.status}")` });
-    }
-
-    const now = new Date();
-    const statusHistory = appendHistory(booking, status, now);
-    const updates = {
-        status,
-        statusHistory,
-        approvedBy: req.user.email,
-        approvedAt: now,
-        updatedAt: now,
-    };
-    if (status === 'rejected') {
-        updates.rejectionReason = String(req.body.reason ?? '').trim().slice(0, 500);
-    }
-
-    await bookings.updateOne(query, { $set: updates });
-    res.send(await bookings.findOne(query));
 });
 
 app.get('/api/admin/payments/summary', verifyToken, verifyAdmin, async (req, res) => {
@@ -660,8 +732,9 @@ const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 5 * 1024 * 1024, files: 1 },
     fileFilter: (req, file, callback) => {
-        if (file.mimetype?.startsWith('image/')) callback(null, true);
-        else callback(new Error('Only image files are allowed'));
+        const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+        if (allowed.includes(file.mimetype)) callback(null, true);
+        else callback(new Error('Only JPG, PNG, WEBP or GIF images are allowed'));
     },
 });
 
@@ -682,109 +755,163 @@ app.post('/api/uploads/image', verifyToken, upload.single('image'), async (req, 
     }
 
     const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.success || !data?.data?.url) {
+    const hostedUrl = data?.data?.url;
+    if (!response.ok || !data?.success || !isValidHttpUrl(hostedUrl)) {
         return res.status(502).send({ message: data?.error?.message || 'Image upload failed' });
     }
-    res.send({ url: data.data.url });
+    res.send({ url: hostedUrl });
 });
 
 // ---------- payments ----------
+const PAYMENT_CURRENCY = 'usd';
+
+async function reconcilePaidBooking(payment) {
+    const bookingId = toObjectId(payment.bookingId) || payment.bookingId;
+    if (!bookingId) return payment;
+    await bookings.updateOne(
+        { _id: bookingId, status: 'completed' },
+        { $set: { paymentStatus: 'paid', paidAt: payment.paidAt, updatedAt: new Date() } },
+    );
+    return payment;
+}
+
 async function recordPaidCheckout(session) {
     const stripeSessionId = session.id;
     const bookingId = session.metadata?.bookingId;
     if (!stripeSessionId || !bookingId) return null;
+    const objectId = toObjectId(bookingId);
+    if (!objectId) return null;
 
     const existing = await payments.findOne({ stripeSessionId });
-    if (existing) return existing;
+    if (existing) return reconcilePaidBooking(existing);
 
-    const booking = await bookings.findOne({ _id: new ObjectId(bookingId) });
-    if (!booking) return null;
+    const booking = await bookings.findOne({ _id: objectId });
+    if (!booking || booking.status !== 'completed') return null;
 
-    const amount = session.amount_total !== undefined && session.amount_total !== null
-        ? Number(session.amount_total) / 100
-        : Number(booking.finalAmount || 0);
+    const existingBookingPayment = await payments.findOne({ bookingId: objectId });
+    if (existingBookingPayment) return reconcilePaidBooking(existingBookingPayment);
 
+    // The amount and currency are authoritative from MongoDB, never from the client.
+    const amount = Number(booking.finalAmount);
+    const paidAmount = session.amount_total === undefined || session.amount_total === null
+        ? amount
+        : Number(session.amount_total) / 100;
+    const currency = String(session.currency || PAYMENT_CURRENCY).toLowerCase();
+    if (!Number.isFinite(amount) || amount <= 0 || currency !== PAYMENT_CURRENCY ||
+        Math.abs(paidAmount - amount) > 0.009) {
+        console.warn('[payments] Ignored Stripe session with mismatched amount/currency', stripeSessionId);
+        return null;
+    }
+
+    const paidAt = new Date();
     const doc = {
-        bookingId: new ObjectId(bookingId),
+        bookingId: objectId,
         serviceTitle: booking.serviceTitle,
         customerName: booking.customerName,
         customerEmail: booking.customerEmail,
         technicianName: booking.technicianName,
         technicianEmail: booking.technicianEmail,
         amount,
-        currency: (session.currency || 'usd').toUpperCase(),
+        currency: currency.toUpperCase(),
         transactionId: session.payment_intent || stripeSessionId,
         stripeSessionId,
         paymentStatus: 'paid',
-        paidAt: new Date(),
-        createdAt: new Date(),
+        paidAt,
+        createdAt: paidAt,
     };
 
     try {
-        const paidAt = doc.paidAt;
         const result = await payments.insertOne(doc);
-        await bookings.updateOne({ _id: new ObjectId(bookingId) }, {
-            $set: { paymentStatus: 'paid', paidAt, updatedAt: new Date() },
-        });
-        return { ...doc, _id: result.insertedId };
+        return await reconcilePaidBooking({ ...doc, _id: result.insertedId });
     } catch (error) {
         if (error?.code === 11000) {
-            const raced = await payments.findOne({ stripeSessionId });
-            if (raced) return raced;
+            const raced = await payments.findOne({
+                $or: [{ stripeSessionId }, { bookingId: objectId }],
+            });
+            if (raced) return reconcilePaidBooking(raced);
         }
         throw error;
     }
+}
+
+function clientUrl() {
+    return String(process.env.CLIENT_URL || 'http://localhost:3000')
+        .split(',')[0]
+        .trim()
+        .replace(/\/$/, '');
 }
 
 app.post('/api/payments/create-checkout-session', verifyToken, verifyCustomer, async (req, res) => {
     if (!stripe) return res.status(503).send({ message: 'Payments unavailable: STRIPE_SECRET_KEY not configured' });
     if (!req.body.bookingId) return res.status(400).send({ message: 'bookingId is required' });
 
-    const objectId = new ObjectId(req.body.bookingId);
+    const objectId = toObjectId(req.body.bookingId);
+    if (!objectId) return res.status(400).send({ message: 'Invalid bookingId' });
     const booking = await bookings.findOne({ _id: objectId });
     if (!booking || String(booking.customerEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
         return res.status(404).send({ message: 'Booking not found' });
     }
     if (booking.status !== 'completed') return res.status(400).send({ message: 'Booking must be completed before payment' });
-    if (booking.paymentStatus === 'paid') return res.status(400).send({ message: 'Booking is already paid' });
+    if (booking.paymentStatus === 'paid' || await payments.findOne({ bookingId: objectId })) {
+        return res.status(400).send({ message: 'Booking is already paid' });
+    }
 
     const unitAmount = Math.round(Number(booking.finalAmount) * 100);
     if (!Number.isFinite(unitAmount) || unitAmount <= 0) return res.status(400).send({ message: 'Invalid final amount' });
 
-    const session = await stripe.checkout.sessions.create({
-        mode: 'payment',
-        line_items: [{
-            quantity: 1,
-            price_data: {
-                currency: 'usd',
-                unit_amount: unitAmount,
-                product_data: { name: booking.serviceTitle || 'FixMate repair service' },
-            },
-        }],
-        metadata: { bookingId: objectId.toString(), customerEmail: booking.customerEmail },
-        success_url: `${process.env.CLIENT_URL || 'http://localhost:3000'}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${process.env.CLIENT_URL || 'http://localhost:3000'}/payment/cancel`,
-    });
-
-    res.send({ url: session.url });
+    try {
+        const session = await stripe.checkout.sessions.create({
+            mode: 'payment',
+            line_items: [{
+                quantity: 1,
+                price_data: {
+                    currency: PAYMENT_CURRENCY,
+                    unit_amount: unitAmount,
+                    product_data: { name: booking.serviceTitle || 'FixMate repair service' },
+                },
+            }],
+            metadata: { bookingId: objectId.toString(), customerEmail: booking.customerEmail },
+            success_url: `${clientUrl()}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+            cancel_url: `${clientUrl()}/payment/cancel`,
+        });
+        if (!session.url) return res.status(502).send({ message: 'Stripe did not return a checkout URL' });
+        res.send({ url: session.url });
+    } catch (error) {
+        console.error('[payments] checkout error', error?.message || error);
+        return res.status(502).send({ message: 'Could not start checkout. Please try again.' });
+    }
 });
 
-app.get('/api/payments/verify', verifyToken, async (req, res) => {
+app.get('/api/payments/verify', verifyToken, verifyCustomer, async (req, res) => {
     if (!stripe) return res.status(503).send({ message: 'Payments unavailable: STRIPE_SECRET_KEY not configured' });
 
     const sessionId = req.query.session_id;
-    if (!sessionId) return res.status(400).send({ message: 'session_id is required' });
+    if (!sessionId || typeof sessionId !== 'string') return res.status(400).send({ message: 'session_id is required' });
 
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
-    if (req.user.role === 'customer' && session.metadata?.customerEmail) {
-        if (String(session.metadata.customerEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
-            return res.status(403).send({ message: 'This checkout session does not belong to you' });
-        }
+    let session;
+    try {
+        session = await stripe.checkout.sessions.retrieve(sessionId);
+    } catch (error) {
+        console.error('[payments] verify error', error?.message || error);
+        return res.status(400).send({ message: 'Invalid payment session' });
     }
-    if (session.payment_status !== 'paid') return res.status(400).send({ message: 'Payment has not been completed' });
+
+    const bookingId = session.metadata?.bookingId;
+    if (!bookingId) return res.status(400).send({ message: 'Checkout session is missing its booking reference' });
+    const objectId = toObjectId(bookingId);
+    if (!objectId) return res.status(400).send({ message: 'Invalid booking reference' });
+
+    const booking = await bookings.findOne({ _id: objectId });
+    if (!booking) return res.status(404).send({ message: 'Booking for this checkout session was not found' });
+    if (String(booking.customerEmail).toLowerCase() !== String(req.user.email).toLowerCase()) {
+        return res.status(403).send({ message: 'This checkout session does not belong to you' });
+    }
+    if (session.mode !== 'payment' || session.payment_status !== 'paid') {
+        return res.status(400).send({ message: 'Payment has not been completed' });
+    }
 
     const payment = await recordPaidCheckout(session);
-    if (!payment) return res.status(404).send({ message: 'Booking for this checkout session was not found' });
+    if (!payment) return res.status(409).send({ message: 'Payment details do not match this booking' });
 
     res.send({ amount: Number(payment.amount), transactionId: payment.transactionId, bookingId: String(payment.bookingId) });
 });
@@ -807,7 +934,10 @@ app.use((err, req, res, next) => {
         return res.status(400).send({ message: err.message });
     }
     if (err?.type === 'entity.parse.failed') return res.status(400).send({ message: 'Invalid JSON body' });
-    res.status(500).send({ message: err.message ?? 'Internal server error' });
+    if (err?.name === 'BSONError' || err?.name === 'BSONTypeError') {
+        return res.status(400).send({ message: 'Invalid identifier' });
+    }
+    res.status(500).send({ message: process.env.NODE_ENV === 'production' ? 'Internal server error' : (err.message ?? 'Internal server error') });
 });
 
 // ---------- seed data ----------
@@ -839,11 +969,10 @@ const serviceSeeds = [
     { title: 'Circuit Breaker & Fuse Box Repair', category: 'Electrical', description: 'Tripping breakers and fuse box faults repaired.', price: 120, duration: '1-2 hours', mode: 'Home Visit', area: 'Westside', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1504307651254-35680f356dfd?auto=format&fit=crop&w=900&q=80' },
 ];
 
-const WORKFLOW_CHAIN = ['requested', 'approved', 'quoted', 'quote-accepted', 'in-progress', 'completed'];
+const WORKFLOW_CHAIN = ['requested', 'accepted', 'in-progress', 'completed'];
 
 function buildHistory(status) {
-    // Backwards-compatible alias for the old "accepted" seed/status value.
-    const normalized = status === 'accepted' ? 'approved' : status;
+    const normalized = status;
     let sequence;
 
     if (normalized === 'rejected') sequence = ['requested', 'rejected'];
@@ -928,9 +1057,9 @@ async function seedDatabase() {
 
     const bookingSeeds = [
         { serviceIndex: 4, customer: 'customer1@fixmate.com', status: 'requested', dayOffset: 2, address: '12 Oak Street, Apt 4B', problem: 'The AC is running but the room never cools down and the indoor unit is leaking water.' },
-        { serviceIndex: 6, customer: 'customer2@fixmate.com', status: 'approved', dayOffset: 4, address: '88 Maple Avenue', problem: 'The refrigerator stopped cooling overnight and the compressor makes a loud clicking noise.' },
-        { serviceIndex: 7, customer: 'customer1@fixmate.com', status: 'quoted', dayOffset: 3, address: '12 Oak Street, Apt 4B', problem: 'The fridge door will not seal and cold air escapes around the whole frame.' },
-        { serviceIndex: 8, customer: 'customer2@fixmate.com', status: 'quote-accepted', dayOffset: 1, address: '88 Maple Avenue', problem: 'The smart TV screen is cracked on the left corner after it tipped over.' },
+        { serviceIndex: 6, customer: 'customer2@fixmate.com', status: 'accepted', dayOffset: 4, address: '88 Maple Avenue', problem: 'The refrigerator stopped cooling overnight and the compressor makes a loud clicking noise.' },
+        { serviceIndex: 7, customer: 'customer1@fixmate.com', status: 'accepted', dayOffset: 3, address: '12 Oak Street, Apt 4B', problem: 'The fridge door will not seal and cold air escapes around the whole frame.' },
+        { serviceIndex: 8, customer: 'customer2@fixmate.com', status: 'accepted', dayOffset: 1, address: '88 Maple Avenue', problem: 'The smart TV screen is cracked on the left corner after it tipped over.' },
         { serviceIndex: 10, customer: 'customer1@fixmate.com', status: 'in-progress', dayOffset: 1, address: '12 Oak Street, Apt 4B', problem: 'The washing machine drum will not spin and there is a burning smell during the cycle.' },
         { serviceIndex: 12, customer: 'customer2@fixmate.com', status: 'completed', dayOffset: -2, address: '88 Maple Avenue', problem: 'Several wall sockets in the living room stopped working after a recent storm.' },
         { serviceIndex: 5, customer: 'customer1@fixmate.com', status: 'completed', dayOffset: -5, address: '12 Oak Street, Apt 4B', problem: 'The AC gas finished quickly and the outdoor unit keeps tripping the breaker.', paid: true },
@@ -948,8 +1077,7 @@ async function seedDatabase() {
         const now = new Date();
         const statusHistory = buildHistory(seed.status);
         const stamp = (status) => statusHistory.find((entry) => entry.status === status)?.changedAt;
-        const adminEmail = process.env.ADMIN_EMAIL || 'admin@fixmate.com';
-        const quotedAmount = Number(service.basePrice);
+        const finalAmount = Number(service.basePrice);
 
         const doc = {
             serviceId: service._id,
@@ -965,26 +1093,19 @@ async function seedDatabase() {
             address: seed.address,
             preferredDate: new Date(now.getTime() + seed.dayOffset * 24 * 60 * 60 * 1000).toISOString(),
             problemDescription: seed.problem,
-            status: seed.status === 'accepted' ? 'approved' : seed.status,
-            finalAmount: quotedAmount,
+            status: seed.status,
+            finalAmount,
             paymentStatus: seed.paid ? 'paid' : 'unpaid',
             statusHistory,
             createdAt: new Date(now.getTime() - 24 * 60 * 60 * 1000),
             updatedAt: now,
         };
 
-        if (stamp('approved')) {
-            doc.approvedBy = adminEmail;
-            doc.approvedAt = stamp('approved');
-        }
-        if (stamp('quoted')) {
-            doc.quoteNote = 'Includes parts, labour and a 30-day workmanship warranty.';
-            doc.quotedAt = stamp('quoted');
-        }
-        if (stamp('quote-accepted')) doc.quoteAcceptedAt = stamp('quote-accepted');
-        if (stamp('in-progress')) doc.workStartedAt = stamp('in-progress');
         if (stamp('completed')) doc.completedAt = stamp('completed');
-        if (seed.paid) doc.paidAt = now;
+        if (seed.paid) {
+            doc.paidAt = now;
+            doc.paymentStatus = 'paid';
+        }
 
         const result = await bookings.insertOne(doc);
         bookingsCreated += 1;
