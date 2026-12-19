@@ -68,7 +68,7 @@ export async function connectToMongoDB() {
 }
 
 const connectedClient = await connectToMongoDB();
-const database = connectedClient.db(process.env.MONGODB_DB || "fixmate");
+const database = connectedClient.db(process.env.MONGODB_DB || "FixNest");
 const users = database.collection("users");
 const services = database.collection("services");
 const bookings = database.collection("bookings");
@@ -332,10 +332,10 @@ const verifyAdmin = (req, res, next) => {
 };
 
 // ---------- base routes ----------
-app.get('/', (req, res) => res.send('FixMate API is running'));
+app.get('/', (req, res) => res.send('FixNest API is running'));
 
 app.get('/api/health', (req, res) => {
-    res.send({ status: 'ok', service: 'fixmate-api', time: new Date().toISOString() });
+    res.send({ status: 'ok', service: 'FixNest-api', time: new Date().toISOString() });
 });
 
 // ---------- services ----------
@@ -867,7 +867,7 @@ app.post('/api/payments/create-checkout-session', verifyToken, verifyCustomer, a
                 price_data: {
                     currency: PAYMENT_CURRENCY,
                     unit_amount: unitAmount,
-                    product_data: { name: booking.serviceTitle || 'FixMate repair service' },
+                    product_data: { name: booking.serviceTitle || 'FixNest repair service' },
                 },
             }],
             metadata: { bookingId: objectId.toString(), customerEmail: booking.customerEmail },
@@ -942,31 +942,31 @@ app.use((err, req, res, next) => {
 
 // ---------- seed data ----------
 const accounts = [
-    { name: 'Ava Technician', email: 'tech1@fixmate.com', password: 'Tech123', role: 'technician', phone: '+1 555 0101', area: 'Downtown', bio: 'Certified smartphone and laptop repair specialist.' },
-    { name: 'Noah Technician', email: 'tech2@fixmate.com', password: 'Tech123', role: 'technician', phone: '+1 555 0102', area: 'Westside', bio: 'Appliance and electrical repair expert.' },
-    { name: 'FixMate Admin', email: process.env.ADMIN_EMAIL || 'admin@fixmate.com', password: process.env.ADMIN_PASSWORD || 'Admin123', role: 'admin', phone: '+1 555 0100', area: 'Central', bio: 'FixMate operations administrator.' },
-    { name: 'Mia Customer', email: 'customer1@fixmate.com', password: 'Customer123', role: 'customer', phone: '+1 555 0201', area: 'Downtown', bio: '' },
-    { name: 'Liam Customer', email: 'customer2@fixmate.com', password: 'Customer123', role: 'customer', phone: '+1 555 0202', area: 'Westside', bio: '' },
-    { name: 'FixMate Admin', email: 'admin@gmail.com', password: '123456', role: 'admin', phone: '+1 555 0001', area: 'Central', bio: 'Demo admin account.' },
-    { name: 'Rahim Technician', email: 'rahim@fixmate.com', password: '123456', role: 'technician', phone: '+1 555 0002', area: 'Downtown', bio: 'Demo technician account.' },
+    { name: 'Ava Technician', email: 'tech1@FixNest.com', password: 'Tech123', role: 'technician', phone: '+1 555 0101', area: 'Downtown', bio: 'Certified smartphone and laptop repair specialist.' },
+    { name: 'Noah Technician', email: 'tech2@FixNest.com', password: 'Tech123', role: 'technician', phone: '+1 555 0102', area: 'Westside', bio: 'Appliance and electrical repair expert.' },
+    { name: 'FixNest Admin', email: process.env.ADMIN_EMAIL || 'admin@FixNest.com', password: process.env.ADMIN_PASSWORD || 'Admin123', role: 'admin', phone: '+1 555 0100', area: 'Central', bio: 'FixNest operations administrator.' },
+    { name: 'Mia Customer', email: 'customer1@FixNest.com', password: 'Customer123', role: 'customer', phone: '+1 555 0201', area: 'Downtown', bio: '' },
+    { name: 'Liam Customer', email: 'customer2@FixNest.com', password: 'Customer123', role: 'customer', phone: '+1 555 0202', area: 'Westside', bio: '' },
+    { name: 'FixNest Admin', email: 'admin@gmail.com', password: '123456', role: 'admin', phone: '+1 555 0001', area: 'Central', bio: 'Demo admin account.' },
+    { name: 'Rahim Technician', email: 'rahim@FixNest.com', password: '123456', role: 'technician', phone: '+1 555 0002', area: 'Downtown', bio: 'Demo technician account.' },
     { name: 'Mia Customer', email: 'customer@gmail.com', password: '123456', role: 'customer', phone: '+1 555 0003', area: 'Downtown', bio: '' },
 ];
 
 const serviceSeeds = [
-    { title: 'iPhone Screen Replacement', category: 'Smartphone', description: 'Cracked or unresponsive display replaced with genuine-grade panel.', price: 89, duration: '45-60 min', mode: 'Shop Drop-off', area: 'Downtown', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1512941937669-90a1b58e7e9c?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Android Battery Replacement', category: 'Smartphone', description: 'Fast battery diagnostics and replacement with 6-month warranty.', price: 59, duration: '30-45 min', mode: 'Home Visit', area: 'Westside', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1598327105666-5b89351aff97?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Laptop Screen & Display Repair', category: 'Laptop & PC', description: 'Flickering, cracked or black laptop displays repaired same-day.', price: 129, duration: '1-2 hours', mode: 'Shop Drop-off', area: 'Downtown', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Desktop PC Tune-Up & Virus Removal', category: 'Laptop & PC', description: 'System clean-up, malware removal and performance optimisation.', price: 75, duration: '1-2 hours', mode: 'Home Visit', area: 'Westside', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1587831990711-23ca6441447b?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Split AC Deep Cleaning & Servicing', category: 'AC', description: 'Indoor unit deep clean, coil treatment and airflow restoration.', price: 99, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1626654033368-73b0864b2e7d?auto=format&fit=crop&w=900&q=80' },
-    { title: 'AC Gas Refill & Leak Repair', category: 'AC', description: 'Refrigerant leak detection and cooling performance test.', price: 145, duration: '2-3 hours', mode: 'Home Visit', area: 'Westside', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1615874959474-d609969a20ed?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Refrigerator Compressor Repair', category: 'Refrigerator', description: 'Cooling failure, compressor and thermostat repair.', price: 189, duration: '2-3 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1571175443880-49e1d25b2bc5?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Fridge Door Seal Replacement', category: 'Refrigerator', description: 'Worn gasket replacement to stop cold air leaks.', price: 79, duration: '45-60 min', mode: 'Home Visit', area: 'Westside', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1556911220-bff31c812dba?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Smart TV Screen Repair', category: 'TV', description: 'LED/LCD panel repair for cracked screens and dead pixels.', price: 219, duration: '2-3 hours', mode: 'Home Visit', area: 'Downtown', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1593359677879-a4bb92f829d1?auto=format&fit=crop&w=900&q=80' },
-    { title: 'TV Power Board & Backlight Fix', category: 'TV', description: 'No-power and dim-screen issues repaired with genuine boards.', price: 115, duration: '1-2 hours', mode: 'Shop Drop-off', area: 'Westside', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1461151304267-38535e780c79?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Washing Machine Drum & Motor Repair', category: 'Washing Machine', description: 'Drum not spinning and drainage faults fixed.', price: 139, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1626806787461-102c1bfaaea1?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Washer Pump & Hose Replacement', category: 'Washing Machine', description: 'Leaking or clogged pumps and hoses replaced.', price: 85, duration: '60-90 min', mode: 'Home Visit', area: 'Westside', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1604335399105-a0c585fd81a1?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Home Electrical Wiring Inspection', category: 'Electrical', description: 'Certified safety inspection and faulty socket replacement.', price: 95, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@fixmate.com', image: 'https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=900&q=80' },
-    { title: 'Circuit Breaker & Fuse Box Repair', category: 'Electrical', description: 'Tripping breakers and fuse box faults repaired.', price: 120, duration: '1-2 hours', mode: 'Home Visit', area: 'Westside', tech: 'rahim@fixmate.com', image: 'https://images.unsplash.com/photo-1504307651254-35680f356dfd?auto=format&fit=crop&w=900&q=80' },
+    { title: 'iPhone Screen Replacement', category: 'Smartphone', description: 'Cracked or unresponsive display replaced with genuine-grade panel.', price: 89, duration: '45-60 min', mode: 'Shop Drop-off', area: 'Downtown', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1512941937669-90a1b58e7e9c?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Android Battery Replacement', category: 'Smartphone', description: 'Fast battery diagnostics and replacement with 6-month warranty.', price: 59, duration: '30-45 min', mode: 'Home Visit', area: 'Westside', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1598327105666-5b89351aff97?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Laptop Screen & Display Repair', category: 'Laptop & PC', description: 'Flickering, cracked or black laptop displays repaired same-day.', price: 129, duration: '1-2 hours', mode: 'Shop Drop-off', area: 'Downtown', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Desktop PC Tune-Up & Virus Removal', category: 'Laptop & PC', description: 'System clean-up, malware removal and performance optimisation.', price: 75, duration: '1-2 hours', mode: 'Home Visit', area: 'Westside', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1587831990711-23ca6441447b?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Split AC Deep Cleaning & Servicing', category: 'AC', description: 'Indoor unit deep clean, coil treatment and airflow restoration.', price: 99, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1626654033368-73b0864b2e7d?auto=format&fit=crop&w=900&q=80' },
+    { title: 'AC Gas Refill & Leak Repair', category: 'AC', description: 'Refrigerant leak detection and cooling performance test.', price: 145, duration: '2-3 hours', mode: 'Home Visit', area: 'Westside', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1615874959474-d609969a20ed?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Refrigerator Compressor Repair', category: 'Refrigerator', description: 'Cooling failure, compressor and thermostat repair.', price: 189, duration: '2-3 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1571175443880-49e1d25b2bc5?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Fridge Door Seal Replacement', category: 'Refrigerator', description: 'Worn gasket replacement to stop cold air leaks.', price: 79, duration: '45-60 min', mode: 'Home Visit', area: 'Westside', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1556911220-bff31c812dba?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Smart TV Screen Repair', category: 'TV', description: 'LED/LCD panel repair for cracked screens and dead pixels.', price: 219, duration: '2-3 hours', mode: 'Home Visit', area: 'Downtown', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1593359677879-a4bb92f829d1?auto=format&fit=crop&w=900&q=80' },
+    { title: 'TV Power Board & Backlight Fix', category: 'TV', description: 'No-power and dim-screen issues repaired with genuine boards.', price: 115, duration: '1-2 hours', mode: 'Shop Drop-off', area: 'Westside', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1461151304267-38535e780c79?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Washing Machine Drum & Motor Repair', category: 'Washing Machine', description: 'Drum not spinning and drainage faults fixed.', price: 139, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1626806787461-102c1bfaaea1?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Washer Pump & Hose Replacement', category: 'Washing Machine', description: 'Leaking or clogged pumps and hoses replaced.', price: 85, duration: '60-90 min', mode: 'Home Visit', area: 'Westside', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1604335399105-a0c585fd81a1?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Home Electrical Wiring Inspection', category: 'Electrical', description: 'Certified safety inspection and faulty socket replacement.', price: 95, duration: '1-2 hours', mode: 'Home Visit', area: 'Downtown', tech: 'tech2@FixNest.com', image: 'https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=900&q=80' },
+    { title: 'Circuit Breaker & Fuse Box Repair', category: 'Electrical', description: 'Tripping breakers and fuse box faults repaired.', price: 120, duration: '1-2 hours', mode: 'Home Visit', area: 'Westside', tech: 'rahim@FixNest.com', image: 'https://images.unsplash.com/photo-1504307651254-35680f356dfd?auto=format&fit=crop&w=900&q=80' },
 ];
 
 const WORKFLOW_CHAIN = ['requested', 'accepted', 'in-progress', 'completed'];
@@ -1056,15 +1056,15 @@ async function seedDatabase() {
     }
 
     const bookingSeeds = [
-        { serviceIndex: 4, customer: 'customer1@fixmate.com', status: 'requested', dayOffset: 2, address: '12 Oak Street, Apt 4B', problem: 'The AC is running but the room never cools down and the indoor unit is leaking water.' },
-        { serviceIndex: 6, customer: 'customer2@fixmate.com', status: 'accepted', dayOffset: 4, address: '88 Maple Avenue', problem: 'The refrigerator stopped cooling overnight and the compressor makes a loud clicking noise.' },
-        { serviceIndex: 7, customer: 'customer1@fixmate.com', status: 'accepted', dayOffset: 3, address: '12 Oak Street, Apt 4B', problem: 'The fridge door will not seal and cold air escapes around the whole frame.' },
-        { serviceIndex: 8, customer: 'customer2@fixmate.com', status: 'accepted', dayOffset: 1, address: '88 Maple Avenue', problem: 'The smart TV screen is cracked on the left corner after it tipped over.' },
-        { serviceIndex: 10, customer: 'customer1@fixmate.com', status: 'in-progress', dayOffset: 1, address: '12 Oak Street, Apt 4B', problem: 'The washing machine drum will not spin and there is a burning smell during the cycle.' },
-        { serviceIndex: 12, customer: 'customer2@fixmate.com', status: 'completed', dayOffset: -2, address: '88 Maple Avenue', problem: 'Several wall sockets in the living room stopped working after a recent storm.' },
-        { serviceIndex: 5, customer: 'customer1@fixmate.com', status: 'completed', dayOffset: -5, address: '12 Oak Street, Apt 4B', problem: 'The AC gas finished quickly and the outdoor unit keeps tripping the breaker.', paid: true },
-        { serviceIndex: 9, customer: 'customer2@fixmate.com', status: 'rejected', dayOffset: 3, address: '88 Maple Avenue', problem: 'The TV has no power and the backlight flickers when it does turn on.' },
-        { serviceIndex: 3, customer: 'customer1@fixmate.com', status: 'cancelled', dayOffset: 6, address: '12 Oak Street, Apt 4B', problem: 'The desktop keeps restarting and running very slowly after boot.' },
+        { serviceIndex: 4, customer: 'customer1@FixNest.com', status: 'requested', dayOffset: 2, address: '12 Oak Street, Apt 4B', problem: 'The AC is running but the room never cools down and the indoor unit is leaking water.' },
+        { serviceIndex: 6, customer: 'customer2@FixNest.com', status: 'accepted', dayOffset: 4, address: '88 Maple Avenue', problem: 'The refrigerator stopped cooling overnight and the compressor makes a loud clicking noise.' },
+        { serviceIndex: 7, customer: 'customer1@FixNest.com', status: 'accepted', dayOffset: 3, address: '12 Oak Street, Apt 4B', problem: 'The fridge door will not seal and cold air escapes around the whole frame.' },
+        { serviceIndex: 8, customer: 'customer2@FixNest.com', status: 'accepted', dayOffset: 1, address: '88 Maple Avenue', problem: 'The smart TV screen is cracked on the left corner after it tipped over.' },
+        { serviceIndex: 10, customer: 'customer1@FixNest.com', status: 'in-progress', dayOffset: 1, address: '12 Oak Street, Apt 4B', problem: 'The washing machine drum will not spin and there is a burning smell during the cycle.' },
+        { serviceIndex: 12, customer: 'customer2@FixNest.com', status: 'completed', dayOffset: -2, address: '88 Maple Avenue', problem: 'Several wall sockets in the living room stopped working after a recent storm.' },
+        { serviceIndex: 5, customer: 'customer1@FixNest.com', status: 'completed', dayOffset: -5, address: '12 Oak Street, Apt 4B', problem: 'The AC gas finished quickly and the outdoor unit keeps tripping the breaker.', paid: true },
+        { serviceIndex: 9, customer: 'customer2@FixNest.com', status: 'rejected', dayOffset: 3, address: '88 Maple Avenue', problem: 'The TV has no power and the backlight flickers when it does turn on.' },
+        { serviceIndex: 3, customer: 'customer1@FixNest.com', status: 'cancelled', dayOffset: 6, address: '12 Oak Street, Apt 4B', problem: 'The desktop keeps restarting and running very slowly after boot.' },
     ];
 
     let bookingsCreated = 0;
@@ -1144,7 +1144,7 @@ if (process.argv.includes('--seed')) {
 }
 
 app.listen(port, () => {
-    console.log(`FixMate API is running on port ${port}`);
+    console.log(`FixNest API is running on port ${port}`);
 });
 
 export default app;
