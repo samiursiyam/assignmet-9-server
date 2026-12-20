@@ -105,6 +105,8 @@ function toObjectId(value) {
 // `activeKey` is only present while a booking is active, so completed,
 // cancelled and rejected bookings never block a new request.
 const ACTIVE_BOOKING_STATUSES = ['requested', 'accepted', 'in-progress'];
+const ACTIVE_BOOKING_INDEX = 'unique_active_booking_per_customer_service';
+const LEGACY_ACTIVE_BOOKING_INDEX = 'customerEmail_1_serviceId_1_activeKey_1';
 try {
     await bookings.updateMany(
         { status: { $in: ACTIVE_BOOKING_STATUSES } },
@@ -114,9 +116,24 @@ try {
         { status: { $nin: ACTIVE_BOOKING_STATUSES } },
         { $unset: { activeKey: '' } },
     );
+
+    // A plain sparse index still indexes finished bookings as activeKey: null
+    // because customerEmail and serviceId are present. That made completing a
+    // second booking for the same customer + service fail with E11000. Use a
+    // partial unique index that only covers active bookings.
+    const indexes = await bookings.indexes();
+    const legacyIndex = indexes.find((index) => index.name === LEGACY_ACTIVE_BOOKING_INDEX);
+    if (legacyIndex && !legacyIndex.partialFilterExpression) {
+        await bookings.dropIndex(LEGACY_ACTIVE_BOOKING_INDEX);
+    }
+
     await bookings.createIndex(
-        { customerEmail: 1, serviceId: 1, activeKey: 1 },
-        { unique: true, sparse: true },
+        { customerEmail: 1, serviceId: 1 },
+        {
+            name: ACTIVE_BOOKING_INDEX,
+            unique: true,
+            partialFilterExpression: { activeKey: { $exists: true } },
+        },
     );
 } catch (error) {
     console.warn('[db] Could not create active booking index:', error.message);
